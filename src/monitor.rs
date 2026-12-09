@@ -25,7 +25,7 @@ pub struct Monitor {
     pub snapshots: watch::Receiver<Vec<ServerSnapshot>>,
     pub alerts: watch::Receiver<AlertState>,
     /// Firing/Resolved olayları. Okunmayacaksa düşürülmeli (kuyruk birikmesin).
-    pub events: mpsc::UnboundedReceiver<AlertEvent>,
+    pub events: mpsc::Receiver<AlertEvent>,
 }
 
 /// Gerçek sunucular için collector'ları ve motoru başlatır.
@@ -50,7 +50,7 @@ fn rules(cfg: &[config::AlertRule]) -> Vec<AlertRule> {
 
 pub fn start(snapshots: watch::Receiver<Vec<ServerSnapshot>>, rules: Vec<AlertRule>) -> Monitor {
     let (state_tx, alerts) = watch::channel(AlertState::default());
-    let (ev_tx, events) = mpsc::unbounded_channel();
+    let (ev_tx, events) = mpsc::channel(128);
     let mut rx = snapshots.clone();
     tokio::spawn(async move {
         let mut engine = AlertEngine::new(rules);
@@ -71,7 +71,7 @@ pub fn start(snapshots: watch::Receiver<Vec<ServerSnapshot>>, rules: Vec<AlertRu
                 history: engine.history().iter().rev().cloned().collect(),
             });
             for e in evs {
-                let _ = ev_tx.send(e); // alıcı yoksa (TUI) olay atılır
+                let _ = ev_tx.send(e).await; // alıcı yoksa (TUI) olay atılır
             }
         }
     });
