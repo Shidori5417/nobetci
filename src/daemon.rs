@@ -1,13 +1,12 @@
 //! TUI'siz çalışma: uyarı olaylarını bildirimlere çevirip gönderir.
 //!
-//! Gönderim ayrı task'larda yapılır; HTTP yavaşlığı değerlendirmeyi bloklamaz.
+//! Bildirimler olay sırasıyla gönderilir; kanallar aynı anda çalışır.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use color_eyre::eyre::Result;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::task::JoinSet;
 
 use crate::alert::{AlertEvent, AlertEventKind};
 use crate::monitor::Monitor;
@@ -69,35 +68,42 @@ pub fn notification(ev: &AlertEvent) -> Notification {
 }
 
 /// SIGINT/SIGTERM gelene kadar olayları bildirime çevirir.
-pub async fn run(mut monitor: Monitor, notifiers: Vec<Arc<dyn Notifier>>) -> Result<()> {
+pub async fn run(monitor: Monitor, notifiers: Vec<Arc<dyn Notifier>>) -> Result<()> {
     let names: Vec<_> = notifiers.iter().map(|n| n.name()).collect();
     if notifiers.is_empty() {
         tracing::warn!("hiç bildirici yapılandırılmamış: uyarılar yalnızca loglanacak");
     }
     tracing::info!(bildiriciler = ?names, "daemon başladı");
     let mut term = signal(SignalKind::terminate())?;
-    let mut sends = JoinSet::new();
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => { tracing::info!("SIGINT alındı, kapanılıyor"); break }
-            _ = term.recv() => { tracing::info!("SIGTERM alındı, kapanılıyor"); break }
-            ev = monitor.events.recv() => {
-                let Some(ev) = ev else { break };
-                tracing::info!(sunucu = %ev.server, kural = %ev.rule, durum = ?ev.kind, "{}", ev.message);
-                let n = notification(&ev);
-                let nf = notifiers.clone();
-                sends.spawn(async move { notify::send_all(&nf, &n).await });
-                while sends.try_join_next().is_some() {}
-            }
+    let mut events = monitor.events;
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+    let deliveries = async {
+        loop {
+            let ev = tokio::select! {
+                biased;
+                _ = &mut stop_rx, if !events.is_closed() => {
+                    events.close();
+                    continue;
+                }
+                ev = events.recv() => ev,
+            };
+            let Some(ev) = ev else { return };
+            tracing::info!(sunucu = %ev.server, kural = %ev.rule, durum = ?ev.kind, "{}", ev.message);
+            notify::send_all(&notifiers, &notification(&ev)).await;
         }
+    };
+    tokio::pin!(deliveries);
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => tracing::info!("SIGINT alındı, kapanılıyor"),
+        _ = term.recv() => tracing::info!("SIGTERM alındı, kapanılıyor"),
+        _ = &mut deliveries => return Ok(()),
     }
-    if tokio::time::timeout(DRAIN_TIMEOUT, async {
-        while sends.join_next().await.is_some() {}
-    })
-    .await
-    .is_err()
+    let _ = stop_tx.send(());
+    if tokio::time::timeout(DRAIN_TIMEOUT, &mut deliveries)
+        .await
+        .is_err()
     {
-        tracing::warn!("bazı bildirimler kapanışta gönderilemedi");
+        tracing::warn!("bildirim kuyruğunun kapanış süresi doldu");
     }
     Ok(())
 }
