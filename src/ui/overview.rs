@@ -25,8 +25,7 @@ pub fn max_disk_percent(s: &ServerSnapshot) -> Option<f64> {
     s.disks
         .as_ref()?
         .iter()
-        .filter(|d| d.used + d.available > 0)
-        .map(|d| 100.0 * d.used as f64 / (d.used + d.available) as f64)
+        .filter_map(crate::model::DiskUsage::usage_percent)
         .reduce(f64::max)
 }
 
@@ -277,5 +276,24 @@ mod tests {
     fn uptime_bicimi() {
         assert_eq!(format_uptime(Duration::from_secs(90_000)), "1g 1s");
         assert_eq!(format_uptime(Duration::from_secs(300)), "5d");
+    }
+
+    #[test]
+    fn max_disk_percent_tasma_yapmaz() {
+        let s = ServerSnapshot {
+            checked: true,
+            reachable: true,
+            disks: Some(vec![crate::model::DiskUsage {
+                filesystem: "/dev/sda1".into(),
+                fstype: "ext4".into(),
+                mount: "/".into(),
+                total: u64::MAX,
+                used: u64::MAX,
+                available: u64::MAX,
+            }]),
+            ..Default::default()
+        };
+        assert_eq!(max_disk_percent(&s), Some(100.0));
+        assert_eq!(health(&s), Health::Critical);
     }
 }
