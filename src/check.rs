@@ -52,7 +52,9 @@ async fn connect_with_prompt(t: &ssh::Target) -> Result<ssh::Session, SshError> 
 async fn check_server(s: &crate::config::ServerConfig) -> Result<String, SshError> {
     let t = ssh::resolve(s)?;
     let session = connect_with_prompt(&t).await?;
-    let out = session.exec(&parser::build_command(&s.services)).await?;
+    let out = session.exec(&parser::build_command(&s.services)).await;
+    session.disconnect().await;
+    let out = out?;
     let b = parser::parse_batch(&out);
     let na = || "?".to_string();
     let cores = b

@@ -133,6 +133,7 @@ async fn run_server(idx: usize, server: ServerConfig, interval: Duration, tx: Tx
                         }
                         Err(e) => {
                             tracing::warn!("{}: okuma hatası: {e}", server.name);
+                            session.disconnect().await;
                             break e;
                         }
                     }
