@@ -33,6 +33,8 @@ pub enum ConfigError {
     InvalidAlert(String),
     #[error("uyarı kuralı '{rule}' tanımsız sunucuyu adlandırıyor: {server}")]
     UnknownAlertServer { rule: String, server: String },
+    #[error("geçersiz bildirim ayarı: {0}")]
+    InvalidNotify(&'static str),
 }
 
 /// Loglara sızmaması için `Debug` çıktısı `***` olan gizli değer.
@@ -168,8 +170,47 @@ impl Config {
                 return Err(ConfigError::MissingHost(s.name.clone()));
             }
         }
+        if let Some(d) = &self.notify.discord {
+            validate_discord_url(d.webhook_url.expose())?;
+        }
+        if let Some(t) = &self.notify.telegram {
+            validate_telegram_token(t.bot_token.expose())?;
+            if t.chat_id.trim().is_empty() {
+                return Err(ConfigError::InvalidNotify(
+                    "notify.telegram.chat_id boş olamaz",
+                ));
+            }
+        }
         crate::alert::validate(&self.alerts, &self.servers)
     }
+}
+
+fn validate_discord_url(url: &str) -> Result<(), ConfigError> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or(ConfigError::InvalidNotify(
+            "notify.discord.webhook_url https:// ile başlamalı",
+        ))?;
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ConfigError::InvalidNotify(
+            "notify.discord.webhook_url geçerli bir HTTPS adresi olmalı",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_telegram_token(token: &str) -> Result<(), ConfigError> {
+    if token.is_empty()
+        || token.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '\\' | '@' | '%')
+        })
+    {
+        return Err(ConfigError::InvalidNotify(
+            "notify.telegram.bot_token boş olamaz ve URL/denetim karakteri içeremez",
+        ));
+    }
+    Ok(())
 }
 
 /// Varsayılan config yolu: `~/.config/nobetci/config.toml`.
@@ -288,5 +329,38 @@ servers = ["vds-1"]
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn bildirim_url_ve_token_dogrulanir_sir_sizdirilmaz() {
+        for bad in [
+            "[notify.discord]\nwebhook_url = \"http://discord.com/api/webhooks/GIZLI\"\n",
+            "[notify.discord]\nwebhook_url = \"\"\n",
+            "[notify.discord]\nwebhook_url = \"https://\"\n",
+            "[notify.discord]\nwebhook_url = \"https://discord.com/api/GIZLI bosluk\"\n",
+            "[notify.telegram]\nbot_token = \"\"\nchat_id = \"1\"\n",
+            "[notify.telegram]\nbot_token = \"123:GIZLI/yol\"\nchat_id = \"1\"\n",
+            "[notify.telegram]\nbot_token = \"123:GIZLI?x=1\"\nchat_id = \"1\"\n",
+            "[notify.telegram]\nbot_token = \"123:GIZLI#frag\"\nchat_id = \"1\"\n",
+            "[notify.telegram]\nbot_token = \"123:GIZLI bosluk\"\nchat_id = \"1\"\n",
+            "[notify.telegram]\nbot_token = \"123:ok_token-1\"\nchat_id = \"   \"\n",
+        ] {
+            let err = Config::parse(bad).expect_err(bad);
+            assert!(
+                matches!(err, ConfigError::InvalidNotify(_)),
+                "{bad} -> {err:?}"
+            );
+            assert!(
+                !err.to_string().contains("GIZLI"),
+                "hata mesajı sırrı sızdırmamalı: {err}"
+            );
+        }
+        assert!(
+            Config::parse(
+                "[notify.discord]\nwebhook_url = \"https://discord.com/api/webhooks/1/tok\"\n\
+                 [notify.telegram]\nbot_token = \"123456:ABC-def_789\"\nchat_id = \"-100123\"\n"
+            )
+            .is_ok()
+        );
     }
 }
