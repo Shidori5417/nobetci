@@ -36,6 +36,10 @@ pub struct LogView {
     error: Option<String>,
     /// Arama terimi (büyük/küçük harf duyarsız alt dize).
     term: String,
+    /// Küçük harfe katlanmış arama terimi önbelleği.
+    folded_term: Vec<char>,
+    /// `lines` ile paralel: her satırın geçerli terimle eşleşip eşleşmediği.
+    matched: VecDeque<bool>,
     /// `true` ise yalnızca eşleşen satırlar görünür (`f`).
     only: bool,
     /// `n`/`N` hedefi: `lines` içindeki mutlak indeks.
@@ -55,6 +59,8 @@ impl LogView {
             ended: false,
             error: None,
             term: String::new(),
+            folded_term: Vec::new(),
+            matched: VecDeque::new(),
             only: false,
             cursor: None,
             editing: false,
@@ -83,56 +89,56 @@ impl LogView {
         }
     }
 
+    fn rebuild_search(&mut self) {
+        self.folded_term = fold_str(&self.term);
+        self.matched.clear();
+        self.matched.reserve(self.lines.len());
+        for l in &self.lines {
+            self.matched
+                .push_back(!find_spans(l, &self.folded_term).is_empty());
+        }
+    }
+
     pub fn push_lines(&mut self, new: Vec<String>) {
-        let needle = fold_str(&self.term);
         for l in new {
             if self.lines.len() == MAX_LINES {
                 self.lines.pop_front();
+                self.matched.pop_front();
                 // İndeksler kaydı; en eski satırsa hedef kaybolur.
                 self.cursor = self.cursor.and_then(|c| c.checked_sub(1));
             }
+            let is_match = !find_spans(&l, &self.folded_term).is_empty();
             // Takipte değilsek görünüm kaymasın.
-            if self.back > 0 && self.visible(&l, &needle) {
+            if self.back > 0 && (!self.only || is_match) {
                 self.back += 1;
             }
             self.lines.push_back(l);
+            self.matched.push_back(is_match);
         }
         self.back = self.back.min(self.count().saturating_sub(1));
     }
 
-    /// Satır şu an listede görünür mü? (`f` kapalıysa hepsi.)
-    fn visible(&self, line: &str, needle: &[char]) -> bool {
-        !self.only || !find_spans(line, needle).is_empty()
-    }
-
     fn count(&self) -> usize {
-        let needle = fold_str(&self.term);
-        self.lines
-            .iter()
-            .filter(|l| self.visible(l, &needle))
-            .count()
+        if self.only {
+            self.matched.iter().filter(|&&m| m).count()
+        } else {
+            self.lines.len()
+        }
     }
 
     /// Eşleşen satırların mutlak indeksleri.
     fn match_indices(&self) -> Vec<usize> {
-        let needle = fold_str(&self.term);
-        self.lines
+        self.matched
             .iter()
             .enumerate()
-            .filter(|(_, l)| !find_spans(l, &needle).is_empty())
-            .map(|(i, _)| i)
+            .filter_map(|(i, &m)| m.then_some(i))
             .collect()
     }
 
     /// Hedef satırı görünür alanın ortasına getirir ve takipten çıkar.
     fn reveal(&mut self, idx: usize) {
-        let needle = fold_str(&self.term);
         let pos = if self.only {
-            self.lines
-                .iter()
-                .take(idx)
-                .filter(|l| !find_spans(l, &needle).is_empty())
-                .count()
+            self.matched.iter().take(idx).filter(|&&m| m).count()
         } else {
             idx
         };
@@ -168,6 +174,7 @@ impl LogView {
             match code {
                 KeyCode::Esc => {
                     self.term.clear();
+                    self.rebuild_search();
                     self.editing = false;
                 }
                 KeyCode::Enter => {
@@ -181,8 +188,12 @@ impl LogView {
                 }
                 KeyCode::Backspace => {
                     self.term.pop();
+                    self.rebuild_search();
                 }
-                KeyCode::Char(c) => self.term.push(c),
+                KeyCode::Char(c) => {
+                    self.term.push(c);
+                    self.rebuild_search();
+                }
                 _ => {}
             }
             self.cursor = None;
@@ -221,12 +232,11 @@ impl LogView {
     pub fn draw(&self, f: &mut Frame) {
         let [body, footer] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(f.area());
-        let needle = fold_str(&self.term);
         let shown: Vec<(usize, &String)> = self
             .lines
             .iter()
             .enumerate()
-            .filter(|(_, l)| self.visible(l, &needle))
+            .filter(|&(i, _)| !self.only || self.matched[i])
             .collect();
         let mode = if self.back == 0 {
             "takip".to_string()
@@ -248,7 +258,7 @@ impl LogView {
         } else {
             shown[start..end]
                 .iter()
-                .map(|&(i, l)| render_line(l, &needle, self.cursor == Some(i)))
+                .map(|&(i, l)| render_line(l, &self.folded_term, self.cursor == Some(i)))
                 .collect()
         };
         f.render_widget(Paragraph::new(lines).block(block), body);
@@ -571,5 +581,26 @@ mod tests {
             v.on_key(KeyCode::Char('k'));
             term.draw(|f| v.draw(f)).unwrap();
         }
+    }
+
+    #[test]
+    fn arama_onbellegi_tasmada_ve_duzenlemede_tutarli() {
+        let mut v = view();
+        type_term(&mut v, "özel");
+        let mut batch = lines(MAX_LINES);
+        batch[0] = "özel ilk".into();
+        batch[MAX_LINES - 1] = "özel son".into();
+        v.push_lines(batch);
+        assert_eq!(v.match_indices(), vec![0, MAX_LINES - 1]);
+        // Tampon taşınca ilk satır atılır ve indeksler kayar.
+        v.push_lines(vec!["normal".into(), "özel yeni".into()]);
+        assert_eq!(v.lines.len(), v.matched.len());
+        assert_eq!(v.match_indices(), vec![MAX_LINES - 3, MAX_LINES - 1]);
+        // Terim temizlenip değiştirilince önbellek yeniden hesaplanır.
+        v.on_key(KeyCode::Char('/'));
+        v.on_key(KeyCode::Esc);
+        assert!(v.match_indices().is_empty());
+        type_term(&mut v, "normal");
+        assert_eq!(v.match_indices(), vec![MAX_LINES - 2]);
     }
 }

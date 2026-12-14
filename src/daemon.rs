@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use color_eyre::eyre::Result;
-use tokio::signal::unix::{SignalKind, signal};
 
 use crate::alert::{AlertEvent, AlertEventKind};
 use crate::monitor::Monitor;
@@ -74,7 +73,8 @@ pub async fn run(monitor: Monitor, notifiers: Vec<Arc<dyn Notifier>>) -> Result<
         tracing::warn!("hiç bildirici yapılandırılmamış: uyarılar yalnızca loglanacak");
     }
     tracing::info!(bildiriciler = ?names, "daemon başladı");
-    let mut term = signal(SignalKind::terminate())?;
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut events = monitor.events;
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
     let deliveries = async {
@@ -93,9 +93,15 @@ pub async fn run(monitor: Monitor, notifiers: Vec<Arc<dyn Notifier>>) -> Result<
         }
     };
     tokio::pin!(deliveries);
+    #[cfg(unix)]
     tokio::select! {
         _ = tokio::signal::ctrl_c() => tracing::info!("SIGINT alındı, kapanılıyor"),
         _ = term.recv() => tracing::info!("SIGTERM alındı, kapanılıyor"),
+        _ = &mut deliveries => return Ok(()),
+    }
+    #[cfg(not(unix))]
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => tracing::info!("SIGINT alındı, kapanılıyor"),
         _ = &mut deliveries => return Ok(()),
     }
     let _ = stop_tx.send(());
