@@ -11,6 +11,7 @@ use std::time::Duration;
 
 const MARKER_PREFIX: &str = "@@NOBETCI:";
 const MARKER_SUFFIX: &str = "@@";
+const SERVICE_ERR_PREFIX: &str = "@@NOBETCI_SYSTEMCTL_ERR:";
 
 /// Servis adı güvenli mi? `[A-Za-z0-9@._:-]+`, tire ile başlayamaz (seçenek sanılmasın).
 pub fn valid_service_name(name: &str) -> bool {
@@ -56,13 +57,10 @@ pub fn build_command(services: &[String]) -> String {
     if names.is_empty() {
         s.push_str(&format!("echo {MARKER_PREFIX}services{MARKER_SUFFIX}; "));
     } else {
-        section(
-            "services",
-            &format!(
-                "systemctl show {} --property=Id,LoadState,ActiveState,SubState",
-                names.join(" ")
-            ),
-        );
+        s.push_str(&format!(
+            "echo {MARKER_PREFIX}services{MARKER_SUFFIX}; systemctl show {} --property=Id,LoadState,ActiveState,SubState 2>/dev/null || echo {SERVICE_ERR_PREFIX}$?; ",
+            names.join(" ")
+        ));
     }
     s.push_str(&format!("echo {MARKER_PREFIX}end{MARKER_SUFFIX}"));
     debug_assert!(!s.contains('\''));
@@ -116,6 +114,20 @@ pub struct ParsedBatch {
     pub services: Result<Vec<ServiceStatus>, ParseError>,
 }
 
+fn parse_services_section(body: &str) -> Result<Vec<ServiceStatus>, ParseError> {
+    for line in body.lines() {
+        if let Some(code) = line.trim().strip_prefix(SERVICE_ERR_PREFIX) {
+            let detail = if code.is_empty() {
+                "systemctl başarısız".to_string()
+            } else {
+                format!("systemctl başarısız (çıkış kodu {code})")
+            };
+            return Err(super::malformed("services", &detail));
+        }
+    }
+    Ok(parse_services(body))
+}
+
 /// Toplu çıktıyı ayrıştırır. Eksik bölüm `MissingSection` hatası olur.
 pub fn parse_batch(output: &str) -> ParsedBatch {
     let sections = split_sections(output);
@@ -132,7 +144,7 @@ pub fn parse_batch(output: &str) -> ParsedBatch {
         uptime: get("uptime").and_then(parse_uptime),
         disks: get("df").and_then(parse_df),
         net: get("netdev").and_then(parse_net_dev),
-        services: get("services").map(parse_services),
+        services: get("services").and_then(parse_services_section),
     }
 }
 
@@ -272,5 +284,15 @@ mod tests {
         let p = parse_batch("@@NOBETCI:stat@@\n@@NOBETCI:services@@\n@@NOBETCI:end@@\n");
         assert_eq!(p.stat, Err(ParseError::Empty));
         assert_eq!(p.services, Ok(vec![]));
+    }
+
+    #[test]
+    fn systemctl_error_sentinel_is_reported() {
+        let out = "@@NOBETCI:services@@\n@@NOBETCI_SYSTEMCTL_ERR:127\n@@NOBETCI:end@@\n";
+        let p = parse_batch(out);
+        assert!(matches!(
+            p.services,
+            Err(ParseError::Malformed { what: "services", ref detail }) if detail.contains("127")
+        ));
     }
 }

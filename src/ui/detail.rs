@@ -13,7 +13,7 @@ use ratatui::widgets::{
 
 use super::overview::{centered, draw_help, format_uptime, gauge, health, health_icon};
 use super::{App, Confirm, Level};
-use crate::model::{DiskUsage, ServiceStatus};
+use crate::model::ServiceStatus;
 use crate::state::ServerState;
 
 /// "1.5G" biçiminde okunabilir boyut.
@@ -41,11 +41,6 @@ pub fn format_rate(bps: f64) -> String {
 fn tail(buf: &VecDeque<f64>, width: u16) -> Vec<u64> {
     let skip = buf.len().saturating_sub(width as usize);
     buf.iter().skip(skip).map(|v| v.max(0.0) as u64).collect()
-}
-
-fn disk_percent(d: &DiskUsage) -> Option<f64> {
-    let denom = d.used + d.available;
-    (denom > 0).then(|| 100.0 * d.used as f64 / denom as f64)
 }
 
 /// Servis durumu: metin ve renk. Bulunamayan unit çökme değil, sarı "bulunamadı".
@@ -283,9 +278,9 @@ fn draw_disks(f: &mut Frame, area: Rect, st: &ServerState) {
             Cell::from(format!(
                 "{} / {}",
                 format_bytes(d.used),
-                format_bytes(d.used + d.available)
+                format_bytes(d.usable_total())
             )),
-            Cell::from(gauge(disk_percent(d))),
+            Cell::from(gauge(d.usage_percent())),
         ])
     });
     let table = Table::new(
@@ -315,6 +310,15 @@ fn draw_services(f: &mut Frame, area: Rect, app: &App) {
     } else {
         Block::bordered().title(" Servisler (s: seç) ")
     };
+    if let Some(err) = &st.latest.services_error {
+        f.render_widget(
+            Paragraph::new(format!("servisler okunamadı: {err}"))
+                .style(Style::new().fg(Color::Yellow))
+                .block(block),
+            area,
+        );
+        return;
+    }
     if st.latest.services.is_empty() {
         f.render_widget(
             Paragraph::new("izlenen servis yok")
@@ -461,5 +465,35 @@ mod tests {
                 term.draw(|f| draw(f, &app)).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn asiri_disk_degerlerinde_cizim_panic_olmaz() {
+        let mut snap = demo::snapshots(0).remove(0);
+        snap.disks = Some(vec![crate::model::DiskUsage {
+            filesystem: "/dev/sda1".into(),
+            fstype: "ext4".into(),
+            mount: "/".into(),
+            total: u64::MAX,
+            used: u64::MAX,
+            available: u64::MAX,
+        }]);
+        let mut app = App::new(vec![snap], test_actions());
+        app.detail = true;
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+    }
+
+    #[test]
+    fn servis_hatasi_detayda_gosterilir() {
+        let mut snap = demo::snapshots(0).remove(0);
+        snap.services.clear();
+        snap.services_error = Some("systemctl başarısız (çıkış kodu 127)".into());
+        let mut app = App::new(vec![snap], test_actions());
+        app.detail = true;
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let text = screen(&term);
+        assert!(text.contains("servisler okunamadı"), "{text}");
     }
 }

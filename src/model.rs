@@ -59,6 +59,23 @@ pub struct DiskUsage {
     pub available: u64,
 }
 
+impl DiskUsage {
+    /// Kullanıcıya açık toplam alan (`used + available`, taşma güvenli).
+    ///
+    /// ext4 gibi dosya sistemlerinde root rezervini dışarıda bıraktığı için
+    /// `df` kullanım yüzdesiyle uyumludur.
+    pub fn usable_total(&self) -> u64 {
+        self.used.saturating_add(self.available)
+    }
+
+    /// Disk doluluk yüzdesi (`used / (used + available)`).
+    /// Payda sıfırsa `None` döner.
+    pub fn usage_percent(&self) -> Option<f64> {
+        let denom = self.usable_total();
+        (denom > 0).then(|| self.used as f64 * 100.0 / denom as f64)
+    }
+}
+
 /// `/proc/net/dev` satırı (kümülatif sayaçlar).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetDev {
@@ -110,6 +127,8 @@ pub struct ServerSnapshot {
     pub disks: Option<Vec<DiskUsage>>,
     pub uptime: Option<Duration>,
     pub services: Vec<ServiceStatus>,
+    /// `systemctl` okuma hatası varsa dolu olur; servisler sessizce boş görünmez.
+    pub services_error: Option<String>,
     /// Toplam ağ hızı (bayt/sn); ilk örnekte veya hata durumunda `None`.
     pub net_rx_bps: Option<f64>,
     pub net_tx_bps: Option<f64>,
@@ -119,4 +138,37 @@ pub struct ServerSnapshot {
     pub seq: u64,
     /// Erişilemezken bir sonraki bağlanma denemesinin zamanı.
     pub retry_at: Option<Instant>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disk(total: u64, used: u64, available: u64) -> DiskUsage {
+        DiskUsage {
+            filesystem: "/dev/sda1".into(),
+            fstype: "ext4".into(),
+            mount: "/".into(),
+            total,
+            used,
+            available,
+        }
+    }
+
+    #[test]
+    fn disk_usage_percent_root_rezervini_disarida_birakir() {
+        // ext4 %5 root rezervi: total=1000, used=874, available=76 -> 874/950 = %92.0
+        let d = disk(1000, 874, 76);
+        assert_eq!(d.usable_total(), 950);
+        let pct = d.usage_percent().unwrap();
+        assert!((pct - 92.0).abs() < 1e-9, "beklenen 92.0, gelen {pct}");
+    }
+
+    #[test]
+    fn disk_usage_percent_sifir_ve_tasma_guvenli() {
+        assert_eq!(disk(1000, 0, 0).usage_percent(), None);
+        let huge = disk(u64::MAX, u64::MAX, u64::MAX);
+        assert_eq!(huge.usable_total(), u64::MAX);
+        assert!((huge.usage_percent().unwrap() - 100.0).abs() < 1e-9);
+    }
 }

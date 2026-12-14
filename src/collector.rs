@@ -67,6 +67,10 @@ fn snapshot_from(name: &str, batch: ParsedBatch, prev: &mut Prev, now: Instant) 
     prev.stat = batch.stat.ok();
     prev.net = batch.net.ok();
     prev.at = Some(now);
+    let (services, services_error) = match batch.services {
+        Ok(v) => (v, None),
+        Err(e) => (Vec::new(), Some(e.to_string())),
+    };
     ServerSnapshot {
         name: name.to_string(),
         checked: true,
@@ -76,7 +80,8 @@ fn snapshot_from(name: &str, batch: ParsedBatch, prev: &mut Prev, now: Instant) 
         load: batch.load.ok(),
         disks: batch.disks.ok(),
         uptime: batch.uptime.ok(),
-        services: batch.services.unwrap_or_default(),
+        services,
+        services_error,
         net_rx_bps: rates.map(|r| r.0),
         net_tx_bps: rates.map(|r| r.1),
         error: None,
@@ -133,6 +138,7 @@ async fn run_server(idx: usize, server: ServerConfig, interval: Duration, tx: Tx
                         }
                         Err(e) => {
                             tracing::warn!("{}: okuma hatası: {e}", server.name);
+                            session.disconnect().await;
                             break e;
                         }
                     }
@@ -224,5 +230,6 @@ mod tests {
         let s = snapshot_from("a", b, &mut prev, Instant::now());
         assert!(s.mem.is_none() && s.load.is_none() && s.disks.is_none() && s.uptime.is_none());
         assert!(s.reachable && s.error.is_none());
+        assert!(s.services_error.is_some());
     }
 }

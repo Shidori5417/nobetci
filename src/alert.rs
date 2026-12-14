@@ -392,7 +392,7 @@ fn metric_value(m: Metric, s: &ServerSnapshot) -> Option<(f64, String)> {
             s.disks
                 .as_ref()?
                 .iter()
-                .filter_map(|d| Some((pct(d.used, d.total)?, d)))
+                .filter_map(|d| Some((d.usage_percent()?, d)))
                 .max_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(v, d)| (v, format!("disk kullanımı ({})", d.mount)))
         }
@@ -744,6 +744,28 @@ mod tests {
         assert!(ev[0].message.contains("%93.4"), "{}", ev[0].message);
         assert!(ev[0].message.contains("/data"));
         assert!(ev[0].message.contains("eşik > 90"));
+    }
+
+    #[test]
+    fn disk_uyarisi_ext4_rezervinde_ui_ile_ayni_yuzdeyi_kullanir() {
+        // used/total = %87.4 ama used/(used+available) = 874/950 = %92.0
+        let c = clock();
+        let mut e = AlertEngine::new(vec![rule("disk_usage > 90", 0, &["*"])]);
+        let mut s = snap("a");
+        s.disks = Some(vec![DiskUsage {
+            filesystem: "/dev/sda1".into(),
+            fstype: "ext4".into(),
+            mount: "/".into(),
+            total: 1000,
+            used: 874,
+            available: 76,
+        }]);
+        let disk_pct = s.disks.as_ref().unwrap()[0].usage_percent().unwrap();
+        assert!((disk_pct - 92.0).abs() < 1e-9);
+        let ev = run(&mut e, &c, 0, &[s]);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind, AlertEventKind::Firing);
+        assert!(ev[0].message.contains("%92.0"), "{}", ev[0].message);
     }
 
     #[test]

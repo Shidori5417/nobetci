@@ -234,40 +234,62 @@ async fn connect_inner(t: &Target) -> Result<Session, SshError> {
     Ok(Session { handle })
 }
 
-/// Önce ssh-agent (varsa), sonra anahtar dosyaları. Parola yok, istem yok.
-async fn authenticate(handle: &mut Handle<Client>, t: &Target) -> Result<(), SshError> {
-    let mut tried: Vec<String> = Vec::new();
-    let rsa_hash = handle
-        .best_supported_rsa_hash()
-        .await
-        .map_err(other)?
-        .flatten();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthStep {
+    Agent,
+    IdentityFiles,
+}
 
-    if std::env::var_os("SSH_AUTH_SOCK").is_some() {
-        match AgentClient::connect_env().await {
-            Ok(mut agent) => match agent.request_identities().await {
-                Ok(ids) => {
-                    for id in ids {
-                        let AgentIdentity::PublicKey { key, .. } = id else {
-                            continue;
-                        };
-                        match handle
-                            .authenticate_publickey_with(&t.user, key, rsa_hash, &mut agent)
-                            .await
-                        {
-                            Ok(r) if r.success() => return Ok(()),
-                            Ok(_) => {}
-                            Err(e) => tried.push(format!("agent: {e}")),
-                        }
-                    }
-                    tried.push("agent: kabul edilen anahtar yok".into());
-                }
-                Err(e) => tried.push(format!("agent: {e}")),
-            },
-            Err(e) => tried.push(format!("agent: {e}")),
-        }
+/// Açıkça anahtar (`key` / `IdentityFile`) verildiyse önce anahtar dosyaları,
+/// aksi halde önce `ssh-agent` denenir.
+fn auth_order(explicit_identities: bool) -> [AuthStep; 2] {
+    if explicit_identities {
+        [AuthStep::IdentityFiles, AuthStep::Agent]
+    } else {
+        [AuthStep::Agent, AuthStep::IdentityFiles]
     }
+}
 
+async fn try_agent(
+    handle: &mut Handle<Client>,
+    t: &Target,
+    rsa_hash: Option<HashAlg>,
+    tried: &mut Vec<String>,
+) -> bool {
+    if std::env::var_os("SSH_AUTH_SOCK").is_none() {
+        return false;
+    }
+    match AgentClient::connect_env().await {
+        Ok(mut agent) => match agent.request_identities().await {
+            Ok(ids) => {
+                for id in ids {
+                    let AgentIdentity::PublicKey { key, .. } = id else {
+                        continue;
+                    };
+                    match handle
+                        .authenticate_publickey_with(&t.user, key, rsa_hash, &mut agent)
+                        .await
+                    {
+                        Ok(r) if r.success() => return true,
+                        Ok(_) => {}
+                        Err(e) => tried.push(format!("agent: {e}")),
+                    }
+                }
+                tried.push("agent: kabul edilen anahtar yok".into());
+            }
+            Err(e) => tried.push(format!("agent: {e}")),
+        },
+        Err(e) => tried.push(format!("agent: {e}")),
+    }
+    false
+}
+
+async fn try_identity_files(
+    handle: &mut Handle<Client>,
+    t: &Target,
+    rsa_hash: Option<HashAlg>,
+    tried: &mut Vec<String>,
+) -> bool {
     for path in &t.identities {
         if !path.exists() {
             if t.explicit_identities {
@@ -279,7 +301,7 @@ async fn authenticate(handle: &mut Handle<Client>, t: &Target) -> Result<(), Ssh
             Ok(k) => k,
             Err(russh::keys::Error::KeyIsEncrypted) => {
                 tried.push(format!(
-                    "{}: anahtar parolalı ve ssh-agent yok (parola istenmez)",
+                    "{}: anahtar parolalı (parola istenmez, ssh-agent gerekli)",
                     path.display()
                 ));
                 continue;
@@ -291,15 +313,45 @@ async fn authenticate(handle: &mut Handle<Client>, t: &Target) -> Result<(), Ssh
         };
         let key = PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash);
         match handle.authenticate_publickey(&t.user, key).await {
-            Ok(r) if r.success() => return Ok(()),
+            Ok(r) if r.success() => return true,
             Ok(_) => tried.push(format!("{}: sunucu reddetti", path.display())),
             Err(e) => tried.push(format!("{}: {e}", path.display())),
+        }
+    }
+    false
+}
+
+/// Açık `key`/`IdentityFile` varsa önce dosyalar sonra ssh-agent; yoksa önce ssh-agent
+/// sonra varsayılan dosyalar denenir. Parola yok, istem yok.
+async fn authenticate(handle: &mut Handle<Client>, t: &Target) -> Result<(), SshError> {
+    let mut tried: Vec<String> = Vec::new();
+    let rsa_hash = handle
+        .best_supported_rsa_hash()
+        .await
+        .map_err(other)?
+        .flatten();
+
+    for step in auth_order(t.explicit_identities) {
+        let ok = match step {
+            AuthStep::Agent => try_agent(handle, t, rsa_hash, &mut tried).await,
+            AuthStep::IdentityFiles => try_identity_files(handle, t, rsa_hash, &mut tried).await,
+        };
+        if ok {
+            return Ok(());
         }
     }
     if tried.is_empty() {
         tried.push("kullanılabilir anahtar bulunamadı".into());
     }
     Err(SshError::Auth(tried.join("; ")))
+}
+
+/// Tamponu `limit` baytı aşmayacak biçimde doldurur.
+fn append_bounded(buf: &mut Vec<u8>, data: &[u8], limit: usize) {
+    let remaining = limit.saturating_sub(buf.len());
+    if remaining > 0 {
+        buf.extend_from_slice(&data[..data.len().min(remaining)]);
+    }
 }
 
 /// Çalışmış bir komutun sonucu.
@@ -325,9 +377,9 @@ impl Session {
         let mut res = ExecOutput::default();
         while let Some(msg) = ch.wait().await {
             match msg {
-                ChannelMsg::Data { data } if out.len() < MAX_OUTPUT => out.extend_from_slice(&data),
-                ChannelMsg::ExtendedData { data, .. } if err.len() < MAX_OUTPUT => {
-                    err.extend_from_slice(&data);
+                ChannelMsg::Data { data } => append_bounded(&mut out, &data, MAX_OUTPUT),
+                ChannelMsg::ExtendedData { data, .. } => {
+                    append_bounded(&mut err, &data, MAX_OUTPUT);
                 }
                 ChannelMsg::ExitStatus { exit_status } => res.status = Some(exit_status),
                 ChannelMsg::Close => break,
@@ -346,12 +398,14 @@ impl Session {
         Ok(ch)
     }
 
-    /// Oturumu nazikçe kapatır (hata yok sayılır).
+    /// Oturumu nazikçe kapatır (hata veya zaman aşımı yok sayılır).
     pub async fn disconnect(&self) {
-        let _ = self
-            .handle
-            .disconnect(russh::Disconnect::ByApplication, "", "en")
-            .await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.handle
+                .disconnect(russh::Disconnect::ByApplication, "", "en"),
+        )
+        .await;
     }
 
     /// Komutu çalıştırıp stdout'u döner. Süre ve boyut sınırlıdır.
@@ -474,5 +528,23 @@ mod tests {
         let check = |p| russh::keys::check_known_hosts_path("h.example", p, &key, &path).unwrap();
         assert!(check(22) && check(2222) && !check(2223));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn kimlik_dogrulama_sirasi_acik_anahtari_once_dener() {
+        assert_eq!(auth_order(true), [AuthStep::IdentityFiles, AuthStep::Agent]);
+        assert_eq!(
+            auth_order(false),
+            [AuthStep::Agent, AuthStep::IdentityFiles]
+        );
+    }
+
+    #[test]
+    fn append_bounded_siniri_asmaz() {
+        let mut buf = Vec::new();
+        append_bounded(&mut buf, b"abcd", 6);
+        append_bounded(&mut buf, b"efghij", 6);
+        append_bounded(&mut buf, b"klm", 6);
+        assert_eq!(buf, b"abcdef");
     }
 }
