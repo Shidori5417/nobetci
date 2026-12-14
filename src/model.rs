@@ -127,6 +127,8 @@ pub struct ServerSnapshot {
     pub disks: Option<Vec<DiskUsage>>,
     pub uptime: Option<Duration>,
     pub services: Vec<ServiceStatus>,
+    /// `systemctl` okuma hatası varsa dolu olur; servisler sessizce boş görünmez.
+    pub services_error: Option<String>,
     /// Toplam ağ hızı (bayt/sn); ilk örnekte veya hata durumunda `None`.
     pub net_rx_bps: Option<f64>,
     pub net_tx_bps: Option<f64>,

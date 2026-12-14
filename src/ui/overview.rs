@@ -61,7 +61,7 @@ pub fn health(s: &ServerSnapshot) -> Health {
     let max = vals.into_iter().flatten().fold(0.0, f64::max);
     if max >= CRIT {
         Health::Critical
-    } else if max > WARN || missing_services(s) > 0 {
+    } else if max > WARN || missing_services(s) > 0 || s.services_error.is_some() {
         Health::Warning
     } else {
         Health::Ok
@@ -126,6 +126,8 @@ pub fn draw(f: &mut Frame, app: &App, table_state: &mut TableState) {
         let down = down_services(s);
         let down_cell = if !s.checked || !s.reachable {
             Span::raw("-")
+        } else if s.services_error.is_some() {
+            Span::styled("hata", Style::new().fg(Color::Yellow))
         } else if down > 0 {
             Span::styled(format!("{down} düştü"), Style::new().fg(Color::Red))
         } else if missing_services(s) > 0 {
@@ -295,5 +297,16 @@ mod tests {
         };
         assert_eq!(max_disk_percent(&s), Some(100.0));
         assert_eq!(health(&s), Health::Critical);
+    }
+
+    #[test]
+    fn servis_hatasi_uyari_durumu_verir() {
+        let s = ServerSnapshot {
+            checked: true,
+            reachable: true,
+            services_error: Some("systemctl başarısız".into()),
+            ..Default::default()
+        };
+        assert_eq!(health(&s), Health::Warning);
     }
 }

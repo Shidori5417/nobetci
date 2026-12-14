@@ -310,6 +310,15 @@ fn draw_services(f: &mut Frame, area: Rect, app: &App) {
     } else {
         Block::bordered().title(" Servisler (s: seç) ")
     };
+    if let Some(err) = &st.latest.services_error {
+        f.render_widget(
+            Paragraph::new(format!("servisler okunamadı: {err}"))
+                .style(Style::new().fg(Color::Yellow))
+                .block(block),
+            area,
+        );
+        return;
+    }
     if st.latest.services.is_empty() {
         f.render_widget(
             Paragraph::new("izlenen servis yok")
@@ -473,5 +482,18 @@ mod tests {
         app.detail = true;
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
         term.draw(|f| draw(f, &app)).unwrap();
+    }
+
+    #[test]
+    fn servis_hatasi_detayda_gosterilir() {
+        let mut snap = demo::snapshots(0).remove(0);
+        snap.services.clear();
+        snap.services_error = Some("systemctl başarısız (çıkış kodu 127)".into());
+        let mut app = App::new(vec![snap], test_actions());
+        app.detail = true;
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let text = screen(&term);
+        assert!(text.contains("servisler okunamadı"), "{text}");
     }
 }
